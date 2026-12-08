@@ -5,8 +5,13 @@ import { z } from "zod";
 // ===== Einstellungen =====
 const GEMINI_BASE = "https://generativelanguage.googleapis.com/v1beta/models";
 const DEFAULT_MODEL = "gemini-4-hydrogen";
-// Wenn Hydrogen überlastet ist oder das Limit erreicht ist, werden diese Modelle probiert:
-const FALLBACK_MODELS = ["gemini-flash-latest", "gemini-flash-lite-latest"];
+// Ausweichmodelle bei Überlastung: erst das meist schnell verfügbare Flash-Lite, dann Flash
+const FALLBACK_MODELS = ["gemini-flash-lite-latest", "gemini-flash-latest"];
+// Cloudflare bricht nach ca. 100 s ab, deshalb bleibt alles darunter
+const TOTAL_BUDGET_MS = 95_000;
+const MIN_ATTEMPT_MS = 8_000;
+const MEDIA_EXTRA_MS = 15_000;
+const RETRY_STATUSES = [404, 408, 429, 500, 502, 503, 504, 524];
 
 type Level = "low" | "medium" | "high" | "xhigh";
 const LEVEL_NAMES: Record<Level, string> = {
@@ -15,6 +20,13 @@ const LEVEL_NAMES: Record<Level, string> = {
 	high: "hoch",
 	xhigh: "sehr hoch",
 };
+// Wie lange pro Modell maximal auf Google gewartet wird
+const LEVEL_TIMEOUT_MS: Record<Level, number> = {
+	low: 30_000,
+	medium: 45_000,
+	high: 75_000,
+	xhigh: 90_000,
+};
 
 let GEMINI_API_KEY = "";
 
@@ -22,7 +34,7 @@ const thinkingSchema = z
 	.enum(["low", "medium", "high", "xhigh"])
 	.optional()
 	.describe(
-		"Denkstufe: low = niedrig (schnell), medium = mittel (Standard), high = hoch, xhigh = sehr hoch (nur Hydrogen, kann lange dauern)",
+		"Denkstufe: low = niedrig (schnell), medium = mittel (Standard), high = hoch, xhigh = sehr hoch (nur Hydrogen, oft zu langsam)",
 	);
 const modelSchema = z
 	.string()
@@ -67,40 +79,70 @@ async function callGemini(opts: {
 	level?: Level;
 	model?: string;
 	search?: boolean;
+	extraMs?: number;
 }): Promise<{ text: string; isError: boolean }> {
+	const start = Date.now();
 	const level = opts.level ?? "medium";
 	const models = opts.model ? [opts.model] : [DEFAULT_MODEL, ...FALLBACK_MODELS];
 	let lastError = "";
 	for (const m of models) {
+		const remaining = TOTAL_BUDGET_MS - (Date.now() - start);
+		if (remaining < MIN_ATTEMPT_MS) {
+			lastError += " Für weitere Modelle war keine Zeit mehr.";
+			break;
+		}
 		const lv = levelFor(m, level);
+		const limit = Math.min(remaining, LEVEL_TIMEOUT_MS[lv] + (opts.extraMs ?? 0));
 		const body: any = {
 			contents: [{ role: "user", parts: opts.parts }],
 			generationConfig: { thinkingConfig: { thinkingLevel: lv } },
 		};
 		if (opts.search) body.tools = [{ google_search: {} }];
-		let res: Response;
+
+		const controller = new AbortController();
+		const timer = setTimeout(() => controller.abort(), limit);
+		let status = 0;
+		let data: any = null;
 		try {
-			res = await fetch(`${GEMINI_BASE}/${m}:generateContent`, {
+			const res = await fetch(`${GEMINI_BASE}/${m}:generateContent`, {
 				method: "POST",
 				headers: { "Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY },
 				body: JSON.stringify(body),
+				signal: controller.signal,
 			});
+			status = res.status;
+			try {
+				data = await res.json();
+			} catch {
+				data = null;
+			}
 		} catch (e: any) {
-			lastError = `Netzwerkfehler bei ${m}: ${e?.message ?? e}`;
+			clearTimeout(timer);
+			if (controller.signal.aborted) {
+				lastError = `Zeitüberschreitung bei ${m}: keine Antwort nach ${Math.round(limit / 1000)} s.`;
+				if (lv === "xhigh") lastError += " Tipp: Denkstufe 'hoch' verwenden.";
+			} else {
+				lastError = `Netzwerkfehler bei ${m}: ${e?.message ?? e}`;
+			}
 			continue;
 		}
-		let data: any = null;
-		try {
-			data = await res.json();
-		} catch {
-			data = null;
+		clearTimeout(timer);
+
+		if (status >= 200 && status < 300) {
+			return { text: formatAnswer(m, lv, data, !!opts.search), isError: false };
 		}
-		if (res.ok) return { text: formatAnswer(m, lv, data, !!opts.search), isError: false };
-		lastError = `Fehler ${res.status} bei ${m}: ${data?.error?.message ?? JSON.stringify(data)}`;
-		// Nur bei Überlastung, Limit, Serverfehler oder unbekanntem Modell das nächste Modell probieren
-		if (![404, 429, 500, 503].includes(res.status)) break;
+		const googleMsg = data?.error?.message ?? JSON.stringify(data);
+		if (opts.search && status === 429) {
+			return {
+				text: `Google-Suche über Gemini ist im kostenlosen Tarif nicht verfügbar (nur mit Abrechnung bei Google). Bitte stattdessen Claudes eigene Websuche nutzen. Meldung von Google: ${googleMsg}`,
+				isError: true,
+			};
+		}
+		lastError = `Fehler ${status} bei ${m}: ${googleMsg}`;
+		// Nur bei Überlastung, Limit, Zeitüberschreitung oder unbekanntem Modell das nächste Modell probieren
+		if (!RETRY_STATUSES.includes(status)) break;
 	}
-	return { text: lastError, isError: true };
+	return { text: lastError.trim(), isError: true };
 }
 
 // ===== Hilfsfunktionen für Medien-Links =====
@@ -160,7 +202,7 @@ function result(r: { text: string; isError: boolean }) {
 
 // ===== MCP-Server mit drei Werkzeugen =====
 function createServer() {
-	const server = new McpServer({ name: "Gemini", version: "2.0.0" });
+	const server = new McpServer({ name: "Gemini", version: "2.1.0" });
 
 	server.registerTool(
 		"ask_gemini",
@@ -184,7 +226,7 @@ function createServer() {
 		{
 			title: "Gemini mit Google-Suche",
 			description:
-				"Lässt Gemini mit Google-Suche antworten (aktuelle Infos aus dem Web) und gibt die Quellen mit zurück.",
+				"Lässt Gemini mit Google-Suche antworten und gibt die Quellen zurück. Funktioniert nur mit aktivierter Abrechnung bei Google, im kostenlosen Tarif nicht. Ohne Abrechnung lieber die eigene Websuche verwenden.",
 			inputSchema: z.object({
 				prompt: z.string().describe("Frage, die mit aktueller Google-Suche beantwortet werden soll"),
 				thinking: thinkingSchema,
@@ -242,7 +284,9 @@ function createServer() {
 				}
 				filePart = { file_data: { file_uri: url.trim(), mime_type: mime } };
 			}
-			return result(await callGemini({ parts: [filePart, { text: task }], level: thinking, model }));
+			return result(
+				await callGemini({ parts: [filePart, { text: task }], level: thinking, model, extraMs: MEDIA_EXTRA_MS }),
+			);
 		},
 	);
 
